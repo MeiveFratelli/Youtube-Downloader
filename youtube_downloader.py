@@ -1,15 +1,13 @@
 import customtkinter
 import threading
+import subprocess
+import urllib.request
+import re
 import os
 import sys
 import time
 import queue
 from tkinter import filedialog, Canvas
-
-try:
-    import yt_dlp
-except ImportError:
-    raise ImportError("Instale com: pip install yt-dlp")
 
 # CONFIG
 customtkinter.set_appearance_mode("Dark")
@@ -34,6 +32,10 @@ if getattr(sys, "frozen", False):
 else:
     PASTA_SCRIPT = os.path.dirname(os.path.abspath(__file__))
     PASTA_RECURSOS = PASTA_SCRIPT
+
+YT_DLP_PATH = os.path.join(PASTA_SCRIPT, "yt-dlp.exe")
+YT_DLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+CREATE_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 FFMPEG_LOCATION = None
 for pasta_candidata in (PASTA_SCRIPT, PASTA_RECURSOS):
@@ -61,6 +63,7 @@ pasta_destino = os.path.join(os.path.expanduser("~"), "Downloads")
 fila_eventos = queue.Queue()
 _ultimo_update = {"tempo": 0.0}
 _ultimo_arquivo = {"caminho": None}
+_yt_dlp_lock = threading.Lock()
 INTERVALO_MINIMO = 0.15
 
 # FILA
@@ -107,64 +110,76 @@ def processar_fila_eventos():
     finally:
         janela.after(100, processar_fila_eventos)
 
+# GERENCIAMENTO DO YT-DLP.EXE
+def garantir_yt_dlp(atualizar=False):
+    with _yt_dlp_lock:
+        if not os.path.exists(YT_DLP_PATH):
+            set_status("Baixando motor yt-dlp...", "white", COR_BADGE_INFO)
+            urllib.request.urlretrieve(YT_DLP_URL, YT_DLP_PATH)
+            set_status("Pronto para baixar!", COR_SUCESSO, COR_BADGE_NEUTRO)
+        elif atualizar:
+            subprocess.run(
+                [YT_DLP_PATH, "-U"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW
+            )
+
+
+def inicializar_yt_dlp_background():
+    try:
+        garantir_yt_dlp(atualizar=True)
+    except Exception:
+        # Se estiver sem internet ao abrir, não trava o app
+        pass
+
 # DOWNLOAD
-def hook_progresso(d):
-    if d["status"] == "downloading":
-        agora = time.time()
-        if agora - _ultimo_update["tempo"] < INTERVALO_MINIMO:
-            return
-        _ultimo_update["tempo"] = agora
-
-        baixado = d.get("downloaded_bytes", 0)
-        total = d.get("total_bytes") or d.get("total_bytes_estimate")
-        percent_str = d.get("_percent_str", "0%").strip()
-        if total:
-            set_progresso(baixado / total)
-        set_status(f"Baixando...  {percent_str}", "white", COR_BADGE_INFO)
-    elif d["status"] == "finished":
-        _ultimo_arquivo["caminho"] = d.get("filename")
-        set_progresso(1.0)
-        set_status("Convertendo / finalizando...", "white", COR_BADGE_INFO)
-
-
-def montar_opcoes(link):
+def montar_comando(link):
     formato_escolhido = seletor_formato.get()
     qualidade_escolhida = seletor_qualidade.get()
     altura = {"480p": "480", "720p": "720", "1080p": "1080"}[qualidade_escolhida]
 
-    ydl_opts = {
-        "outtmpl": os.path.join(pasta_destino, "%(title)s.%(ext)s"),
-        "progress_hooks": [hook_progresso],
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-    }
+    comando = [
+        YT_DLP_PATH,
+        "--no-playlist",
+        "--newline",
+        "--progress",
+        "--no-warnings",
+        "--print", "after_move:FINAL_FILE:%(filepath)s",
+        "-o", os.path.join(pasta_destino, "%(title)s.%(ext)s"),
+    ]
 
     if FFMPEG_LOCATION:
-        ydl_opts["ffmpeg_location"] = FFMPEG_LOCATION
+        comando.extend(["--ffmpeg-location", FFMPEG_LOCATION])
 
     if formato_escolhido == "MP3":
-        ydl_opts.update({
-            "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }],
-        })
+        comando.extend([
+            "-f", "bestaudio/best",
+            "-x",
+            "--audio-format", "mp3",
+            "--audio-quality", "192K",
+        ])
     else:
-        ydl_opts.update({
-            "format": f"bestvideo[height<={altura}][ext=mp4]+bestaudio[ext=m4a]/best[height<={altura}]",
-            "merge_output_format": "mp4",
-        })
+        comando.extend([
+            "-f", f"bestvideo[height<={altura}][ext=mp4]+bestaudio[ext=m4a]/best[height<={altura}]",
+            "--merge-output-format", "mp4",
+        ])
 
-    return ydl_opts
+    comando.append(link)
+    return comando
 
 # ERROS
 def interpretar_erro(mensagem_original):
     msg = mensagem_original.lower()
 
-    if "sign in to confirm your age" in msg or "age" in msg and "restrict" in msg:
+    if "403" in msg or "forbidden" in msg:
+        return (
+            "Acesso bloqueado (Erro 403)",
+            "O YouTube recusou o download. Isso geralmente ocorre quando o motor "
+            "yt-dlp precisa de atualização ou o YouTube limitou temporariamente sua rede.\n\n"
+            "Feche e abra o app novamente para atualizar o yt-dlp ou tente em alguns minutos."
+        )
+    if "sign in to confirm your age" in msg or ("age" in msg and "restrict" in msg):
         return (
             "Restrição de idade",
             "Esse vídeo tem restrição de idade e o YouTube exige login para "
@@ -281,15 +296,60 @@ def mostrar_popup_sucesso(caminho_arquivo):
 # ACOES
 def baixar_video(link):
     _ultimo_arquivo["caminho"] = None
-    set_status("Iniciando download...", "white", COR_BADGE_INFO)
+    set_status("Preparando download...", "white", COR_BADGE_INFO)
 
     try:
-        ydl_opts = montar_opcoes(link)
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([link])
+        garantir_yt_dlp(atualizar=False)
+
+        set_status("Iniciando download...", "white", COR_BADGE_INFO)
+        comando = montar_comando(link)
+
+        processo = subprocess.Popen(
+            comando,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=CREATE_NO_WINDOW
+        )
+
+        linhas_erro = []
+        regex_progresso = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+        for linha in processo.stdout:
+            linha_limpa = linha.strip()
+            if not linha_limpa:
+                continue
+
+            if linha_limpa.startswith("FINAL_FILE:"):
+                _ultimo_arquivo["caminho"] = linha_limpa.split("FINAL_FILE:", 1)[1].strip()
+                continue
+
+            match = regex_progresso.search(linha_limpa)
+            if match:
+                agora = time.time()
+                if agora - _ultimo_update["tempo"] >= INTERVALO_MINIMO:
+                    _ultimo_update["tempo"] = agora
+                    porcentagem = float(match.group(1))
+                    set_progresso(min(porcentagem / 100.0, 1.0))
+                    set_status(f"Baixando...  {porcentagem:.1f}%", "white", COR_BADGE_INFO)
+            elif "[Merger]" in linha_limpa or "[ExtractAudio]" in linha_limpa:
+                set_progresso(1.0)
+                set_status("Convertendo / finalizando...", "white", COR_BADGE_INFO)
+            elif "ERROR:" in linha_limpa:
+                linhas_erro.append(linha_limpa)
+
+        processo.wait()
+
+        if processo.returncode != 0:
+            mensagem_erro = "\n".join(linhas_erro) if linhas_erro else f"Código de saída: {processo.returncode}"
+            raise RuntimeError(mensagem_erro)
+
         set_progresso(1.0)
         set_status("Download concluído com sucesso!", COR_SUCESSO, COR_BADGE_SUCESSO)
         mostrar_popup_sucesso(_ultimo_arquivo["caminho"])
+
     except Exception as e:
         import traceback
         caminho_log = os.path.join(PASTA_SCRIPT, "erro.log")
@@ -486,5 +546,6 @@ status = customtkinter.CTkLabel(
 status.pack(padx=25, pady=(12, 25), fill="x")
 
 # LOOP
+threading.Thread(target=inicializar_yt_dlp_background, daemon=True).start()
 processar_fila_eventos()
 janela.mainloop()
